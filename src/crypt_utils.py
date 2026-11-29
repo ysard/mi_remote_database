@@ -154,3 +154,47 @@ def build_url(url_prefix, params, server="https://sg-urc.io.mi.com", country="FR
     if no_execute:
         return query.url
     return session.send(query).text
+
+
+def build_public_url(url_prefix, data, server="https://sg-urc.io.mi.com", no_execute=False, timeout=30):
+    """Build and execute an URL for the unsigned `/app/public/*` API
+
+    These endpoints are used by recent versions of the app (6383+) for
+    Set-top box devices (brands & models provided by Kookong, vendor `kk`).
+    Unlike the `/controller/*` endpoints, they take a single `data` parameter
+    containing JSON, and do not use the anti-replay signature (no `opaque`,
+    `ts` or `nonce` parameters).
+
+    Example of url:
+    `/app/public/get_stb_match?data={"country":"FR","brandid":3650}`
+
+    .. seealso:: :meth:`build_url`
+
+    :param url_prefix: Fixed part of the url (without server name)
+    :param data: Data serialized as JSON in the `data` parameter
+    :key server: Server url
+    :key no_execute: (Optional) Don't execute the query, just return the URL string.
+        Default: False.
+    :key timeout: (Optional) Timeout of the query in seconds. Default: 30.
+    :type url_prefix: <str>
+    :type data: <dict>
+    :type server: <str>
+    :type no_execute: <boolean>
+    :type timeout: <int>
+    :return: Url or the text of the response
+    :rtype: <str>
+    """
+    headers = {
+        "accept-encoding": "gzip",
+        "user-agent": "okhttp/3.12.2",
+    }
+    query = Request(
+        "GET",
+        server + url_prefix,
+        params=[("data", json.dumps(data, separators=(",", ":")))],
+        headers=headers,
+    ).prepare()
+
+    if no_execute:
+        return query.url
+    return Session().send(query, timeout=timeout).text

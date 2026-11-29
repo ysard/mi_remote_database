@@ -265,7 +265,34 @@ moreover, some examples are available in unit tests.
         B --> |Yes| E[Get all set-topbox brands] --> |/controller/stb/lineup/match/1| D
         D --> |/controller/match/tree/1| G[Get models]
         G --> |/controller/code/1| H[done]
+        B --> |Yes| K[Get Kookong set-top box brands] --> |/app/public/get_stb_brand| L[Get brand]
+        L --> |/app/public/get_stb_match| M[Get models kk_2_*]
+        M --> |/app/public/get_stb_keyset| H
 ```
+
+### Set-top boxes provided by Kookong
+
+The `/controller/stb/lineup/match/1` endpoint only returns Indian set-top box
+lineups. Recent versions of the app (6383+) use other endpoints for set-top boxes,
+giving access to ~1260 brands worldwide (DVB-T, Sky, Humax, AVM Fritz, etc.),
+all provided by Kookong (vendor `kk`).
+
+These endpoints are **not signed** (no `ts`, `nonce` or `opaque` parameters):
+they take a single `data` parameter containing JSON.
+
+- `/app/public/get_stb_brand?data={"country":"FR"}`: list of brands
+  (same objects as `/controller/brand/list/1`);
+- `/app/public/get_stb_match?data={"country":"FR","brandid":3650}`: models of a brand,
+  with only a few codes (power, vol+) used by the app to identify the model
+  (same objects as the `others` section of `/controller/match/tree/1`);
+- `/app/public/get_stb_keyset?data={"id":"kk_2_3650_124"}`: all IR codes of a model
+  (same object as `/controller/code/1`).
+  These `kk_2_*` models are not available via `/controller/code/1`.
+
+Responses look like `{"code":0, "message":"OK", "result":{...}}`; they are converted
+to the usual format (`{"status":0, "data":...}`) before being written in the dump,
+so the brand list is stored in `2_Set-top box_kk.json`, and brands/models in the usual
+`2_Set-top box/` directories. IR codes are encrypted like the others.
 
 ## Pattern object
 
