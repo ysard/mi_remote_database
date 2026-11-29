@@ -17,13 +17,14 @@
 """Interrogation of the Xiaomi API"""
 # Standard imports
 import time
+import json
 import itertools as it
 from pathlib import Path
 from random import shuffle
 from collections import defaultdict
 
 # Custom imports
-from .crypt_utils import build_url
+from .crypt_utils import build_url, build_public_url
 from .xiaomi_parser import (
     load_devices,
     load_brand_list,
@@ -115,9 +116,151 @@ def get_json_model(matchid, vendorid="mi"):
 
 
 ################################################################################
+# Set-top boxes provided by Kookong (vendor kk), via the unsigned /app/public API
+#
+# The `/controller/*` API only exposes Indian set-top box lineups
+# (see :meth:`get_json_stb_brands`). Recent versions of the app (6383+) query
+# these other endpoints for set-top boxes, which give access to ~1260 brands
+# worldwide (DVB-T, Sky, Humax, AVM Fritz, etc.).
+# Their models (`kk_2_<brandid>_<n>`) are NOT available via `/controller/code/1`.
+#
+# Responses look like `{"code":0, "message":"OK", "result": {...}}`;
+# they are converted to the format of the `/controller/*` API
+# (`{"status":0, "data": ...}`) so that dumped files can be loaded by the
+# usual functions (:meth:`load_brand_list`, :meth:`get_vendors_model_ids`,
+# :meth:`build_all_patterns`, etc.).
+#
+# When a query fails (error code, invalid response), the conversion functions
+# return None: nothing is written, so the query is retried on the next dump.
+
+KK_STB_MODEL_PREFIX = "kk_2_"
 
 
-def crawl_brands(output_directory, brands, stb=False):
+def public_result(json_text):
+    """Get the `result` object of a response of the `/app/public/*` API
+
+    :param json_text: Raw response
+    :type json_text: <str>
+    :return: The result object (empty dict if the server has no result),
+        or None if the query failed.
+    :rtype: <dict> or None
+    """
+    try:
+        json_data = json.loads(json_text)
+    except ValueError:
+        LOGGER.error("Invalid response: %s", json_text[:200])
+        return None
+    if not isinstance(json_data, dict) or json_data.get("code") != 0:
+        LOGGER.error("Query failed: %s", json_text[:200])
+        return None
+    return json_data.get("result") or dict()
+
+
+def kk_stb_brands_to_json(json_text):
+    """Convert a `get_stb_brand` response to the format of `/controller/brand/list/1`
+
+    Brand objects are already in the same format (brandid, deviceid, info, etc.).
+    .. seealso:: :meth:`load_brand_list`
+
+    :return: JSON data or None if the query failed.
+    :rtype: <str> or None
+    """
+    result = public_result(json_text)
+    if result is None:
+        return None
+    brands = result.get("data") or []
+    return json.dumps({"status": 0, "data": brands}, ensure_ascii=False)
+
+
+def kk_stb_brand_to_json(json_text):
+    """Convert a `get_stb_match` response to the format of `/controller/match/tree/1`
+
+    Models are in the same format as the `others` section of a brand file
+    (_id, source, frequency, key with power/vol+ codes).
+    .. seealso:: :meth:`load_brand_codes`, :meth:`get_vendors_model_ids`
+
+    :return: JSON data or None if the query failed.
+    :rtype: <str> or None
+    """
+    result = public_result(json_text)
+    if result is None:
+        return None
+    models = result.get("matchs") or []
+    for model in models:
+        # Vendor used to group model ids; all these models are provided by Kookong
+        model.setdefault("source", "kk")
+    return json.dumps(
+        {"status": 0, "data": {"tree": {}, "others": models}}, ensure_ascii=False
+    )
+
+
+def kk_stb_model_to_json(json_text):
+    """Convert a `get_stb_keyset` response to the format of `/controller/code/1`
+
+    The model object contains the same keys (_id, frequency, key).
+    An unknown model gives an empty data field, like `/controller/code/1`.
+
+    :return: JSON data or None if the query failed.
+    :rtype: <str> or None
+    """
+    result = public_result(json_text)
+    if result is None:
+        return None
+    model = result.get("data") or []
+    return json.dumps({"status": 0, "data": model}, ensure_ascii=False)
+
+
+def get_json_kk_stb_brands(country="FR"):
+    """Get all brands of Set-top box devices provided by Kookong
+
+    Example of url used:
+    `/app/public/get_stb_brand?data={"country":"FR"}`
+
+    :return: JSON data in the format of `/controller/brand/list/1`,
+        or None if the query failed.
+    :rtype: <str> or None
+    """
+    return kk_stb_brands_to_json(
+        build_public_url("/app/public/get_stb_brand", {"country": country})
+    )
+
+
+def get_json_kk_stb_brand(brand_id, country="FR"):
+    """Query the API for a set-top box brand and return its models
+
+    Example of url used:
+    `/app/public/get_stb_match?data={"country":"FR","brandid":3650}`
+
+    :return: JSON data in the format of `/controller/match/tree/1`,
+        or None if the query failed.
+    :rtype: <str> or None
+    """
+    return kk_stb_brand_to_json(
+        build_public_url(
+            "/app/public/get_stb_match", {"country": country, "brandid": brand_id}
+        )
+    )
+
+
+def get_json_kk_stb_model(model_id):
+    """Query the API for all the IR codes of a set-top box model
+
+    Example of url used:
+    `/app/public/get_stb_keyset?data={"id":"kk_2_3650_124"}`
+
+    :return: JSON data in the format of `/controller/code/1`,
+        or None if the query failed.
+    :rtype: <str> or None
+    """
+    return kk_stb_model_to_json(
+        build_public_url("/app/public/get_stb_keyset", {"id": model_id})
+    )
+
+
+################################################################################
+
+
+def crawl_brands(output_directory, brands, stb=False, query=None):
     """Query the API for all the given brands and dump the result to the given directory
 
     Brand files are located in `<database_dump>/<device>/*.json`.
@@ -133,14 +276,19 @@ def crawl_brands(output_directory, brands, stb=False):
     :param brands: Dictionary of brand ids as keys, dict of names and device ids as values.
         .. seealso:: :meth:`load_brand_list`, `full_process_device`
     :key stb: Switch to Set-top box devices if True.
+    :key query: (Optional) Function called with a brand id, returning the JSON
+        data of the brand. Default: :meth:`get_json_brand`.
+        Ex: :meth:`get_json_kk_stb_brand`.
     :type output_directory: <str> or <Path>
     :type brands: <dict <int>:<dict>>
     :type stb: <boolean>
+    :type query: <function>
     """
     total = len(brands)
 
     for index, (brand_id, brand) in enumerate(brands.items()):
-        brand_name = brand["name"]
+        # Fix further errors with paths (like device names in load_devices)
+        brand_name = brand["name"].replace("/", "_")
         device_id = brand["deviceid"]
         filepath = Path(f"./{output_directory}/{brand_name}_{brand_id}.json")
         if filepath.exists():
@@ -148,7 +296,14 @@ def crawl_brands(output_directory, brands, stb=False):
 
         # Query the API for the given brand id
         LOGGER.info("Begin %d/%d: %s %s", index, total, brand_name, brand_id)
-        json_data = get_json_brand(brand_id, device_id, stb=stb)
+        if query:
+            json_data = query(brand_id)
+        else:
+            json_data = get_json_brand(brand_id, device_id, stb=stb)
+
+        if json_data is None:
+            # Failed query: nothing is written so it will be retried next time
+            continue
 
         # Dump the result
         filepath.write_text(json_data, encoding="utf-8")
@@ -186,7 +341,15 @@ def crawl_models(output_directory, model_ids, vendorid="mi"):
             continue
         # Query the API for the given brand id
         LOGGER.info("Begin %d/%d: %s", index, total, model_id)
-        json_data = get_json_model(model_id, vendorid=vendorid)
+        if model_id.startswith(KK_STB_MODEL_PREFIX):
+            # Kookong set-top boxes are only available via the /app/public API
+            json_data = get_json_kk_stb_model(model_id)
+        else:
+            json_data = get_json_model(model_id, vendorid=vendorid)
+
+        if json_data is None:
+            # Failed query: nothing is written so it will be retried next time
+            continue
 
         # Dump the result
         filepath.write_text(json_data, encoding="utf-8")
@@ -261,6 +424,24 @@ def dump_database(*_args, db_path="./database_dump", **_kwargs):
         # Download all brands definitions (with power IR code) per deviceid
         LOGGER.info("Downloading device: %s", device_name)
         full_process_device(device_brands_path, json_device_brands_path, stb=stb_device)
+
+        if stb_device:
+            # Set-top boxes provided by Kookong (not listed in the lineups above)
+            # Brand files are stored in the same directory: <name>_<int brandid>.json
+            json_kk_brands_path = Path(f"{db_path}/{device_id}_{device_name}_kk.json")
+            if not json_kk_brands_path.is_file():
+                json_data = get_json_kk_stb_brands()
+                if json_data is None:
+                    LOGGER.error("Kookong set-top box brands not available, skipped")
+                    continue
+                json_kk_brands_path.write_text(json_data, encoding="utf-8")
+
+            LOGGER.info("Downloading device: %s (Kookong brands)", device_name)
+            crawl_brands(
+                device_brands_path,
+                load_brand_list(json_kk_brands_path),
+                query=get_json_kk_stb_brand,
+            )
 
     # Get models per device
     for device_id, device in devices.items():
